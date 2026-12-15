@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+import math
+import numbers
 from typing import Any
 
 import pandas as pd
 
 
 def _header_date(value: object) -> date | None:
-    if value is None or str(value).strip() == "":
+    if value is None or isinstance(value, bool) or str(value).strip() == "":
         return None
-    parsed = pd.to_datetime(str(value).strip(), dayfirst=True, errors="coerce")
+    if isinstance(value, numbers.Real):
+        if not math.isfinite(float(value)):
+            return None
+        return (pd.Timestamp("1899-12-30") + pd.to_timedelta(float(value), unit="D")).date()
+    text = str(value).strip()
+    for date_format in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(text, date_format).date()
+        except ValueError:
+            pass
+    parsed = pd.to_datetime(text, dayfirst=True, errors="coerce")
     return None if pd.isna(parsed) else parsed.date()
 
 
@@ -40,8 +52,10 @@ def movement_records(frame: pd.DataFrame) -> pd.DataFrame:
     result["CTE"] = result["CTE"].astype("string").str.strip()
     result["DATA"] = pd.to_datetime(result["DATA"], errors="coerce").dt.date
     result = result.dropna(subset=["CTE", "DATA"])
-    result = result.loc[result["CTE"].ne("")].drop_duplicates(["DATA", "CTE"])
-    return result.sort_values(["DATA", "CTE"], kind="stable").reset_index(drop=True)
+    result = result.loc[result["CTE"].ne("")]
+    result = result.sort_values(["DATA", "CTE"], kind="stable")
+    # One CTE represents one current ENTRADA movement in this imported snapshot.
+    return result.drop_duplicates("CTE", keep="last").reset_index(drop=True)
 
 
 def sync_daily_movement(
@@ -61,7 +75,9 @@ def sync_daily_movement(
     except gspread.WorksheetNotFound:
         worksheet = sheet.add_worksheet(title=worksheet_name, rows=1000, cols=30)
 
-    values = worksheet.get_all_values()
+    # Unformatted values return real date headers as Google serial numbers,
+    # avoiding locale-dependent strings such as 11/3/2026 (US) vs 03/11/2026 (BR).
+    values = worksheet.get_all_values(value_render_option="UNFORMATTED_VALUE")
     if values:
         width = max(map(len, values))
         matrix = [row + [""] * (width - len(row)) for row in values]
@@ -72,8 +88,10 @@ def sync_daily_movement(
     date_columns: dict[date, int] = {}
     for index, value in enumerate(header):
         parsed = _header_date(value)
-        if parsed is not None and parsed not in date_columns:
-            date_columns[parsed] = index
+        if parsed is not None:
+            date_columns.setdefault(parsed, index)
+            # Normalize old date-typed headers into unambiguous ISO text.
+            header[index] = parsed.isoformat()
 
     incoming_dates = sorted(set(records["DATA"].dropna()))
     for day in incoming_dates:
@@ -86,18 +104,29 @@ def sync_daily_movement(
             for row in matrix[1:]:
                 row.append("")
 
-    globally_seen = {
-        str(value).strip()
-        for row in matrix[1:]
-        for value in row
-        if str(value).strip()
-    }
     added_by_day: dict[date, int] = {}
+    moved_by_day: dict[date, int] = {}
     for record in records.itertuples(index=False):
         cte, day = str(record.CTE).strip(), record.DATA
-        if not cte or day not in date_columns or cte in globally_seen:
+        if not cte or day not in date_columns:
             continue
         column = date_columns[day]
+        positions = [
+            (row_index, column_index)
+            for row_index, row in enumerate(matrix[1:], start=1)
+            for column_index, value in enumerate(row)
+            if str(value).strip() == cte
+        ]
+        target_positions = [position for position in positions if position[1] == column]
+        # A CTE found under another date is corrected to the date in this import.
+        # Also collapse any duplicate copies so it remains globally unique.
+        for row_index, column_index in positions:
+            if column_index != column or (target_positions and (row_index, column_index) != target_positions[0]):
+                matrix[row_index][column_index] = ""
+                if column_index != column:
+                    moved_by_day[day] = moved_by_day.get(day, 0) + 1
+        if target_positions:
+            continue
         row_index = next(
             (index for index in range(1, len(matrix)) if not matrix[index][column]),
             len(matrix),
@@ -105,7 +134,6 @@ def sync_daily_movement(
         if row_index == len(matrix):
             matrix.append([""] * len(header))
         matrix[row_index][column] = cte
-        globally_seen.add(cte)
         added_by_day[day] = added_by_day.get(day, 0) + 1
 
     if matrix and any(matrix):
@@ -120,12 +148,21 @@ def sync_daily_movement(
 
     return {
         "daily_counts": {
-            day.isoformat(): sum(
-                1 for row in matrix[1:] if len(row) > date_columns[day] and row[date_columns[day]]
-            )
+            day.isoformat(): len({
+                str(row[index]).strip()
+                for row in matrix[1:]
+                for index, header_value in enumerate(matrix[0])
+                if _header_date(header_value) == day and index < len(row) and str(row[index]).strip()
+            })
             for day in date_columns
         },
         "added_by_day": {day.isoformat(): count for day, count in added_by_day.items()},
         "total_added": sum(added_by_day.values()),
-        "total_registered": len(globally_seen),
+        "total_moved": sum(moved_by_day.values()),
+        "total_registered": len({
+            str(value).strip()
+            for row in matrix[1:]
+            for value in row
+            if str(value).strip()
+        }),
     }

@@ -513,6 +513,9 @@ st.markdown(
     .st-key-page-filter-clear div[data-testid="stButton"] { justify-content:flex-end; }
     .st-key-page-filter-clear div[data-testid="stButton"] button { width:auto !important; min-width:118px !important; height:36px !important; min-height:36px !important; padding:0 12px !important; border:1px solid #e1e5ec !important; border-radius:9px !important; background:#fff !important; box-shadow:none !important; color:#566176 !important; font-size:11px !important; line-height:normal !important; }
     .st-key-page-filter-clear div[data-testid="stButton"] button:hover { border-color:#c90036 !important; color:#c90036 !important; }
+    .st-key-movement_sync_now div[data-testid="stButton"] { justify-content:flex-start; }
+    .st-key-movement_sync_now div[data-testid="stButton"] button { width:auto !important; min-width:190px !important; height:36px !important; min-height:36px !important; padding:0 14px !important; border:1px solid #e1e5ec !important; border-radius:9px !important; background:#fff !important; box-shadow:none !important; color:#566176 !important; font-size:12px !important; line-height:normal !important; }
+    .st-key-movement_sync_now div[data-testid="stButton"] button:hover { border-color:#c90036 !important; color:#c90036 !important; }
     div[data-testid="stMetric"] { background:transparent; border:0; padding:0; min-height:0; }
     div[data-testid="stMetricLabel"] { color:#788295 !important; font-size:10px !important; }
     div[data-testid="stMetricValue"] { color:#202939; font-size:21px !important; font-weight:700; letter-spacing:-.02em; white-space:nowrap; }
@@ -2208,7 +2211,8 @@ def daily_movement_page() -> None:
         return
     result = MOVEMENT_SYNC_RESULT
     st.caption(
-        f"Esta importação acrescentou {number_br(result['total_added'])} CTE(s); "
+        f"Esta importação acrescentou {number_br(result['total_added'])} CTE(s) e corrigiu "
+        f"a data de {number_br(result.get('total_moved', 0))}; "
         f"total registrado na planilha: {number_br(result['total_registered'])}."
     )
     daily_counts = result["daily_counts"]
@@ -2216,16 +2220,20 @@ def daily_movement_page() -> None:
         st.info("Ainda não há dias registrados na planilha.")
         return
     daily = pd.DataFrame(
-        [(pd.Timestamp(day), count) for day, count in daily_counts.items()],
+        [(pd.Timestamp(day), count) for day, count in daily_counts.items() if count > 0],
         columns=["DIA", "PEDIDOS"],
     ).sort_values("DIA")
+    if daily.empty:
+        st.info("Ainda não há CTEs registrados nos dias disponíveis.")
+        return
     col_chart, col_table = st.columns([1.6, 1], gap="small")
     with col_chart:
         with st.container(border=True):
             st.markdown('<div class="panel-title">PEDIDOS EM ENTRADA POR DIA</div>', unsafe_allow_html=True)
-            figure = px.bar(daily, x="DIA", y="PEDIDOS", text="PEDIDOS", color_discrete_sequence=[RED])
+            chart_data = daily.assign(DIA_LABEL=daily["DIA"].dt.strftime("%d/%m/%Y"))
+            figure = px.bar(chart_data, x="DIA_LABEL", y="PEDIDOS", text="PEDIDOS", color_discrete_sequence=[RED])
             figure.update_traces(textposition="outside", cliponaxis=False)
-            figure.update_layout(height=380, margin=dict(l=8, r=8, t=25, b=8), plot_bgcolor="#fff", paper_bgcolor="#fff", showlegend=False, xaxis_title=None, yaxis_title="Pedidos")
+            figure.update_layout(height=380, margin=dict(l=8, r=8, t=25, b=8), plot_bgcolor="#fff", paper_bgcolor="#fff", showlegend=False, xaxis_title=None, yaxis_title="Pedidos", xaxis=dict(type="category", categoryorder="array", categoryarray=chart_data["DIA_LABEL"].tolist()))
             st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
     with col_table:
         with st.container(border=True):
