@@ -25,6 +25,7 @@ from data import (
     load_source_data,
     powerbi_aging_bucket,
 )
+from movement import movement_records, sync_daily_movement
 
 
 ROOT = Path(__file__).resolve().parent
@@ -36,13 +37,14 @@ LOGO_PATH = ROOT / "images" / "jadlog_logo.webp"
 ICON_PATH = ROOT / "images" / "jadlog_icon.webp"
 RED = "#e5003d"
 VENCIMENTO_FILTER_OPTIONS = ["No prazo", "Vencido"]
-PAGES = ["BACKLOG", "ENTRADA", "CONTROLE LOJAS", "CONTROLE CLIENTES", "FAIXA DE VALOR", "Lista CTE"]
+PAGES = ["BACKLOG", "ENTRADA", "MOVIMENTO DIÁRIO", "CONTROLE LOJAS", "CONTROLE CLIENTES", "FAIXA DE VALOR", "Lista CTE"]
 PAGE_FILTER_KEYS = {
     "BACKLOG": [
         "backlog_emissor", "backlog_shipper", "backlog_status", "backlog_vencimento",
         "backlog_sol", "backlog_evento", "backlog_emissao",
     ],
     "ENTRADA": ["entrada_aging", "entrada_vencimento", "entrada_data", "entrada_sol"],
+    "MOVIMENTO DIÁRIO": [],
     "CONTROLE CLIENTES": [
         "cc_aging_filter_v3", "cc_status_v2", "cc_shipper_v2", "cc_data_v2", "cc_sol_v2",
     ],
@@ -388,6 +390,42 @@ BASE, CONTROL_CLIENTS, CONTROL_STORES, CLASSIFIED_BASE = prepare_dashboard_frame
     _assignment_pairs,
     _RAW_BASE,
 )
+
+
+def sync_movement_for_import() -> tuple[dict | None, str | None]:
+    """Sync each newly imported workbook once per Streamlit session."""
+    try:
+        secrets = st.secrets
+        sheet_id = str(secrets.get("GOOGLE_SHEET_ID", "")).strip()
+        worksheet_name = str(secrets.get("GOOGLE_WORKSHEET_NAME", "Movimento Diário")).strip()
+        service_account = secrets.get("gcp_service_account")
+    except Exception:
+        return None, "Integração Google Sheets não configurada."
+    if not sheet_id or not service_account:
+        return None, "Integração Google Sheets não configurada."
+    attempt_key = f"_movement_sync_attempt_{source_fingerprint}"
+    if st.session_state.get(attempt_key):
+        return st.session_state.get("_movement_sync_result"), st.session_state.get("_movement_sync_error")
+    try:
+        incoming = movement_records(BASE)
+        result = sync_daily_movement(
+            incoming,
+            spreadsheet_id=sheet_id,
+            worksheet_name=worksheet_name,
+            service_account=dict(service_account),
+        )
+        st.session_state["_movement_sync_result"] = result
+        st.session_state["_movement_sync_error"] = None
+        st.session_state[attempt_key] = True
+        return result, None
+    except Exception as error:
+        st.session_state["_movement_sync_result"] = None
+        st.session_state["_movement_sync_error"] = str(error)
+        st.session_state[attempt_key] = True
+        return None, str(error)
+
+
+MOVEMENT_SYNC_RESULT, MOVEMENT_SYNC_ERROR = sync_movement_for_import()
 XLSX_CACHE_EPOCH = hashlib.sha256(
     f"{source_fingerprint}|{CLASSIFICATION_RULES_FINGERPRINT}|{pd.Timestamp.today().date()}|{_assignment_pairs}".encode()
 ).hexdigest()
@@ -2153,6 +2191,51 @@ def faixa_valor_page() -> None:
     footer_detail(df if not df.empty else analysis_base)
 
 
+def daily_movement_page() -> None:
+    st.markdown("Registros de **STATUS_ATUAL = ENTRADA**, agrupados pela data de `DATA_ULTIMA_DATA`.")
+    if st.button("Sincronizar base atual", key="movement_sync_now"):
+        st.session_state.pop(f"_movement_sync_attempt_{source_fingerprint}", None)
+        st.session_state.pop("_movement_sync_error", None)
+        st.rerun()
+    if MOVEMENT_SYNC_ERROR:
+        if MOVEMENT_SYNC_ERROR == "Integração Google Sheets não configurada.":
+            st.warning("Configure `GOOGLE_SHEET_ID`, `GOOGLE_WORKSHEET_NAME` e `gcp_service_account` em `.streamlit/secrets.toml`. Veja as instruções de configuração no README.")
+        else:
+            st.error(f"Falha ao sincronizar com o Google Sheets: {MOVEMENT_SYNC_ERROR}")
+        return
+    if not MOVEMENT_SYNC_RESULT:
+        st.info("Aguardando a sincronização da base importada.")
+        return
+    result = MOVEMENT_SYNC_RESULT
+    st.caption(
+        f"Esta importação acrescentou {number_br(result['total_added'])} CTE(s); "
+        f"total registrado na planilha: {number_br(result['total_registered'])}."
+    )
+    daily_counts = result["daily_counts"]
+    if not daily_counts:
+        st.info("Ainda não há dias registrados na planilha.")
+        return
+    daily = pd.DataFrame(
+        [(pd.Timestamp(day), count) for day, count in daily_counts.items()],
+        columns=["DIA", "PEDIDOS"],
+    ).sort_values("DIA")
+    col_chart, col_table = st.columns([1.6, 1], gap="small")
+    with col_chart:
+        with st.container(border=True):
+            st.markdown('<div class="panel-title">PEDIDOS EM ENTRADA POR DIA</div>', unsafe_allow_html=True)
+            figure = px.bar(daily, x="DIA", y="PEDIDOS", text="PEDIDOS", color_discrete_sequence=[RED])
+            figure.update_traces(textposition="outside", cliponaxis=False)
+            figure.update_layout(height=380, margin=dict(l=8, r=8, t=25, b=8), plot_bgcolor="#fff", paper_bgcolor="#fff", showlegend=False, xaxis_title=None, yaxis_title="Pedidos")
+            st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
+    with col_table:
+        with st.container(border=True):
+            st.markdown('<div class="panel-title">RESUMO DIÁRIO</div>', unsafe_allow_html=True)
+            display = daily.sort_values("DIA", ascending=False).assign(
+                DIA=lambda values: values["DIA"].dt.strftime("%d/%m/%Y")
+            )
+            st.dataframe(display, use_container_width=True, hide_index=True, height=380)
+
+
 def lista_cte_page() -> None:
     sidebar, main = st.columns([.78, 2.2], gap="small")
     with sidebar:
@@ -2222,6 +2305,8 @@ if selected_page == "BACKLOG":
     backlog_page()
 elif selected_page == "ENTRADA":
     entrada_page()
+elif selected_page == "MOVIMENTO DIÁRIO":
+    daily_movement_page()
 elif selected_page == "CONTROLE CLIENTES":
     control_clients_page()
 elif selected_page == "CONTROLE LOJAS":
